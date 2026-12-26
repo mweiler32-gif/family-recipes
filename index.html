@@ -108,6 +108,14 @@ function listView(){
 
 const ingredients=r=>h('ul',{},(r.ingredients||[]).map(i=>h('li',{textContent:scaleLine(i,factor)})));
 
+const MACROS=[['calories','Calories',''],['protein','Protein',' g'],['carbs','Carbs',' g'],['fat','Fat',' g']];
+function macrosView(m){
+  if(!m||!MACROS.some(([k])=>m[k]))return null;
+  return [h('h2',{textContent:'Estimated macros'}),
+    h('p',{textContent:MACROS.filter(([k])=>m[k]).map(([k,label,unit])=>label+' '+m[k]+unit).join(' · ')}),
+    h('p',{className:'muted',textContent:[m.basis,'Estimates only; they do not update when ingredients change.'].filter(Boolean).join('. ')})];
+}
+
 function recipeView(r){
   const servings=r.servings?scaleServings(r.servings,factor):'';
   return [btn('← All recipes',()=>go('list')),
@@ -117,9 +125,10 @@ function recipeView(r){
     factor!==1&&h('p',{className:'muted',textContent:'Ingredient amounts are scaled. Cook times, pan sizes and amounts written inside the steps are not.'}),
     h('h2',{textContent:'Ingredients'}),ingredients(r),
     h('h2',{textContent:'Steps'}),h('ol',{},(r.steps||[]).map(s=>h('li',{textContent:s}))),
+    macrosView(r.macros),
     r.notes&&[h('h2',{textContent:'Notes'}),h('p',{textContent:r.notes})],
     h('div',{className:'row',style:'margin-top:24px'},(r.steps||[]).length>0&&btn('Start cooking',()=>{step=0;keepAwake();go('cook')},'solid'),
-      btn('Edit',()=>needPassword(()=>{editId=r.id;draft={...r,ingredients:(r.ingredients||[]).join('\n'),steps:(r.steps||[]).join('\n')};go('edit')})))];
+      btn('Edit',()=>needPassword(()=>{editId=r.id;draft={...r,...Object.fromEntries(Object.entries(r.macros||{}).map(([k,v])=>['m_'+k,v])),ingredients:(r.ingredients||[]).join('\n'),steps:(r.steps||[]).join('\n')};go('edit')})))];
 }
 
 function cookView(r){
@@ -131,7 +140,7 @@ function cookView(r){
     h('div',{className:'row spread'},prev,step<n-1?btn('Next step',()=>{step++;render()},'solid'):btn('Done',()=>go('recipe'),'solid')))];
 }
 
-const FIELDS=[['title','Name'],['description','Short description',2],['prepTime','Prep time'],['cookTime','Cook time'],['servings','Servings or yield'],['ingredients','Ingredients, one per line',9],['steps','Steps, one per line',9],['notes','Notes',3]];
+const FIELDS=[['title','Name'],['description','Short description',2],['prepTime','Prep time'],['cookTime','Cook time'],['servings','Servings or yield'],['ingredients','Ingredients, one per line',9],['steps','Steps, one per line',9],['notes','Notes',3],['m_basis','Macros are per (for example: serving, 2 Tbsp)'],['m_calories','Calories'],['m_protein','Protein, grams'],['m_carbs','Carbs, grams'],['m_fat','Fat, grams']];
 function editView(){
   const err=h('p',{role:'alert',textContent:message,style:'color:var(--red)'});
   const save=btn(editId?'Save changes':'Save recipe',async()=>{
@@ -139,6 +148,8 @@ function editView(){
     if(!t('title')){err.textContent='Add a name before saving.';return}
     if(!db){err.textContent='Saving is not available in this view.';return}
     const doc={title:t('title'),description:t('description'),prepTime:t('prepTime'),cookTime:t('cookTime'),servings:t('servings'),ingredients:lines('ingredients'),steps:lines('steps'),notes:t('notes')};
+    const macros={};for(const k of ['basis','calories','protein','carbs','fat'])if(String(d['m_'+k]||'').trim())macros[k]=String(d['m_'+k]).trim();
+    if(Object.keys(macros).length)doc.macros=macros;
     const id=editId||'r'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
     save.disabled=true;
     try{
