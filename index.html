@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Family recipes</title>
+<meta name="theme-color" content="#8b1a1a">
+<meta name="apple-mobile-web-app-title" content="Recipes">
+<meta name="robots" content="noindex">
+<style>
+/* deep red cookbook: list -> recipe card -> cook mode */
+:root{--paper:#fbfaf8;--card:#ffffff;--ink:#231c1b;--muted:#6d615e;--red:#8b1a1a;--on:#ffffff;--line:#e6dedb;
+--display:Georgia,"Times New Roman",serif;--body:Arial,Helvetica,sans-serif}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--paper:#171212;--card:#221a1a;--ink:#f1e9e7;--muted:#b5a7a4;--red:#e58b84;--on:#1d0d0c;--line:#3a2e2d}}
+:root[data-theme="dark"]{color-scheme:dark;--paper:#171212;--card:#221a1a;--ink:#f1e9e7;--muted:#b5a7a4;--red:#e58b84;--on:#1d0d0c;--line:#3a2e2d}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.5 var(--body)}
+main{max-width:640px;margin:0 auto;padding:20px 16px 48px}
+h1,h2,h3{font-family:var(--display);color:var(--red);line-height:1.2;text-wrap:balance;margin:0 0 8px}
+h1{font-size:30px}h2{font-size:20px;margin-top:28px;border-bottom:1px solid var(--line);padding-bottom:4px}
+button{font:inherit;min-height:44px;padding:8px 16px;border-radius:8px;border:1px solid var(--red);background:transparent;color:var(--red);cursor:pointer}
+button.solid{background:var(--red);color:var(--on)}
+button:disabled{opacity:.4}
+input,textarea{font:inherit;width:100%;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
+:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.spread{justify-content:space-between}
+.muted{color:var(--muted);font-size:14px}
+.list{display:flex;flex-direction:column;gap:10px;margin-top:16px}
+.item{display:block;width:100%;text-align:left;background:var(--card);border:1px solid var(--line);border-left:5px solid var(--red);color:var(--ink);padding:12px 14px}
+.item strong{display:block;font:bold 19px var(--display)}
+li{margin-bottom:8px}
+label{display:block;font-weight:bold;margin:14px 0 4px}
+.cook{min-height:70vh;display:flex;flex-direction:column;gap:20px}
+.step{font:26px/1.45 var(--display);flex:1}
+details{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 14px}
+summary{cursor:pointer;font-weight:bold}
+</style>
+</head>
+<body>
+<main id="app"><h1>Family recipes</h1><p class="muted">Loading recipes…</p></main>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="config.js"></script>
+<script>
+const app=document.getElementById('app');
+let db=null,auth=null,signedIn=false,next=null,recipes=[],status='loading',view='list',current=null,factor=1,step=0,query='',draft=null,editId=null,message='',confirming=false,lock=null;
+
+function h(tag,props,...kids){const e=document.createElement(tag);Object.assign(e,props||{});e.append(...kids.flat().filter(k=>k!=null&&k!==false));return e}
+const btn=(text,fn,cls)=>h('button',{type:'button',textContent:text,onclick:fn,className:cls||''});
+
+const UNI={'½':'1/2','⅓':'1/3','⅔':'2/3','¼':'1/4','¾':'3/4','⅛':'1/8'};
+function num(s){return s.trim().split(/\s+/).reduce((t,p)=>{const [a,b]=p.split('/');return t+(b?a/b:+a)},0)}
+function fmt(n){
+  let whole=Math.floor(n),rest=n-whole,best=[Math.abs(rest),0,1];
+  for(const d of [2,3,4,6,8])for(let i=1;i<=d;i++){const x=Math.abs(rest-i/d);if(x<best[0]-1e-9)best=[x,i,d]}
+  let [,i,d]=best;if(i===d&&i){whole++;i=0}
+  if(!whole&&!i)return String(+n.toFixed(2));
+  return [whole||'',i?i+'/'+d:''].filter(Boolean).join(' ');
+}
+const QTY=/(\d+\s+\d+\/\d+|\d+\/\d+|\d*\.?\d+)/;
+function scaleLine(line,f){
+  if(f===1)return line;
+  const s=line.replace(/(\d)?([½⅓⅔¼¾⅛])/g,(m,d,u)=>(d?d+' ':'')+UNI[u]);
+  const m=s.match(new RegExp('^'+QTY.source+'(\\s*(?:-|–|to)\\s*'+QTY.source+')?'));
+  if(!m)return line;
+  const a=num(m[1])*f,b=m[3]?num(m[3])*f:null;
+  let rest=s.slice(m[0].length);
+  const many=(b??a)>1;
+  rest=rest.replace(/^(\s+(?:extra large |large |medium |small )?)(cup|clove|egg|lb|qt)s?\b/,(x,pre,w)=>pre+w+(many?'s':''));
+  return fmt(a)+(b!=null?'–'+fmt(b):'')+rest;
+}
+const scaleServings=(s,f)=>f===1?s:s.replace(new RegExp(QTY.source,'g'),x=>fmt(num(x)*f));
+
+function go(v){view=v;confirming=false;message='';if(v!=='cook')release();render();scrollTo(0,0)}
+async function keepAwake(){try{lock=await navigator.wakeLock.request('screen')}catch(e){}}
+function release(){try{lock&&lock.release()}catch(e){}lock=null}
+
+function needPassword(then){
+  if(signedIn||!auth){then();return}
+  next=then;go('unlock');
+}
+function unlockView(){
+  const err=h('p',{role:'alert',style:'color:var(--red)'});
+  const pw=h('input',{id:'pw',type:'password',autocomplete:'current-password'});
+  const form=h('form',{onsubmit:async e=>{e.preventDefault();err.textContent='';
+    try{await auth.signInWithEmailAndPassword(FAMILY_EMAIL,pw.value);signedIn=true;next?next():go('list')}
+    catch(x){err.textContent=x.code==='auth/network-request-failed'?'No connection. Try again.':x.code==='auth/too-many-requests'?'Too many tries. Wait a few minutes.':'That password did not work.'}}},
+    h('label',{htmlFor:'pw',textContent:'Family password'}),pw,err,
+    h('div',{className:'row'},h('button',{type:'submit',className:'solid',textContent:'Unlock'}),btn('Cancel',()=>go('list'))));
+  return [h('h1',{textContent:'Add and edit'}),h('p',{textContent:'Enter the family password once on this device.'}),form];
+}
+
+function listView(){
+  const box=h('div',{className:'list'});
+  const fill=()=>{
+    const q=query.toLowerCase();
+    const found=recipes.filter(r=>[r.title,r.description,...(r.ingredients||[])].join(' ').toLowerCase().includes(q));
+    box.replaceChildren(...found.map(r=>h('button',{type:'button',className:'item',onclick:()=>{current=r.id;factor=1;go('recipe')}},
+      h('strong',{textContent:r.title}),h('span',{className:'muted',textContent:[r.prepTime&&'Prep '+r.prepTime,r.cookTime&&'Cook '+r.cookTime].filter(Boolean).join(' · ')}))));
+    if(!found.length)box.append(h('p',{className:'muted',textContent:status==='loading'?'Loading recipes…':recipes.length?'No recipe matches that search.':'No recipes saved yet.'}));
+  };
+  fill();
+  return [h('div',{className:'row spread'},h('h1',{textContent:'Family recipes'}),btn('Add recipe',()=>needPassword(()=>{editId=null;draft={};go('edit')}),'solid')),
+    h('input',{id:'search',type:'search',placeholder:'Search by name or ingredient',ariaLabel:'Search recipes',value:query,oninput:e=>{query=e.target.value;fill()}}),box];
+}
+
+const ingredients=r=>h('ul',{},(r.ingredients||[]).map(i=>h('li',{textContent:scaleLine(i,factor)})));
+
+function recipeView(r){
+  const servings=r.servings?scaleServings(r.servings,factor):'';
+  return [btn('← All recipes',()=>go('list')),
+    h('h1',{textContent:r.title,style:'margin-top:16px'}),h('p',{textContent:r.description||''}),
+    h('p',{className:'muted',textContent:[r.prepTime&&'Prep '+r.prepTime,r.cookTime&&'Cook '+r.cookTime,servings&&'Serves/makes '+servings].filter(Boolean).join(' · ')}),
+    h('div',{className:'row'},h('span',{className:'muted',textContent:'Scale'}),[.5,1,2,3].map(f=>h('button',{type:'button',textContent:f===.5?'½×':f+'×',className:f===factor?'solid':'',ariaPressed:String(f===factor),onclick:()=>{factor=f;render()}}))),
+    factor!==1&&h('p',{className:'muted',textContent:'Ingredient amounts are scaled. Cook times, pan sizes and amounts written inside the steps are not.'}),
+    h('h2',{textContent:'Ingredients'}),ingredients(r),
+    h('h2',{textContent:'Steps'}),h('ol',{},(r.steps||[]).map(s=>h('li',{textContent:s}))),
+    r.notes&&[h('h2',{textContent:'Notes'}),h('p',{textContent:r.notes})],
+    h('div',{className:'row',style:'margin-top:24px'},(r.steps||[]).length>0&&btn('Start cooking',()=>{step=0;keepAwake();go('cook')},'solid'),
+      btn('Edit',()=>needPassword(()=>{editId=r.id;draft={...r,ingredients:(r.ingredients||[]).join('\n'),steps:(r.steps||[]).join('\n')};go('edit')})))];
+}
+
+function cookView(r){
+  const n=r.steps.length;step=Math.min(step,n-1);
+  const det=h('details',{},h('summary',{textContent:'Ingredients'}),ingredients(r));
+  const prev=btn('Back',()=>{step--;render()});prev.disabled=step===0;
+  return [h('div',{className:'cook'},h('div',{className:'row spread'},h('span',{className:'muted',textContent:r.title}),btn('Close',()=>go('recipe'))),
+    h('h2',{textContent:'Step '+(step+1)+' of '+n,style:'margin:0'}),h('p',{className:'step',textContent:r.steps[step]}),det,
+    h('div',{className:'row spread'},prev,step<n-1?btn('Next step',()=>{step++;render()},'solid'):btn('Done',()=>go('recipe'),'solid')))];
+}
+
+const FIELDS=[['title','Name'],['description','Short description',2],['prepTime','Prep time'],['cookTime','Cook time'],['servings','Servings or yield'],['ingredients','Ingredients, one per line',9],['steps','Steps, one per line',9],['notes','Notes',3]];
+function editView(){
+  const err=h('p',{role:'alert',textContent:message,style:'color:var(--red)'});
+  const save=btn(editId?'Save changes':'Save recipe',async()=>{
+    const d=draft,t=k=>(d[k]||'').trim(),lines=k=>t(k).split('\n').map(x=>x.trim()).filter(Boolean);
+    if(!t('title')){err.textContent='Add a name before saving.';return}
+    if(!db){err.textContent='Saving is not available in this view.';return}
+    const doc={title:t('title'),description:t('description'),prepTime:t('prepTime'),cookTime:t('cookTime'),servings:t('servings'),ingredients:lines('ingredients'),steps:lines('steps'),notes:t('notes')};
+    const id=editId||'r'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+    save.disabled=true;
+    try{
+      await db.ref('recipes/'+id).set(doc);
+      recipes=[...recipes.filter(r=>r.id!==id),{id,...doc}].sort((a,b)=>a.title.localeCompare(b.title));
+      current=id;draft=null;factor=1;go('recipe');
+    }catch(e){save.disabled=false;err.textContent='The recipe did not save. Check your connection and try again. Your text is still here.'}
+  },'solid');
+  const del=editId&&btn(confirming?'Yes, delete for everyone':'Delete recipe',async()=>{
+    if(!confirming){confirming=true;render();return}
+    try{await db.ref('recipes/'+editId).remove();recipes=recipes.filter(r=>r.id!==editId);draft=null;go('list')}
+    catch(e){err.textContent='The recipe was not deleted. Check your connection and try again.'}
+  });
+  return [h('h1',{textContent:editId?'Edit recipe':'Add recipe'}),
+    FIELDS.map(([k,label,rows])=>[h('label',{htmlFor:'f-'+k,textContent:label}),h(rows?'textarea':'input',{id:'f-'+k,value:draft[k]||'',...(rows?{rows}:{}),oninput:e=>draft[k]=e.target.value})]),
+    err,h('div',{className:'row spread'},h('div',{className:'row'},save,btn('Cancel',()=>{draft=null;go(editId?'recipe':'list')})),del)];
+}
+
+function render(){
+  const r=recipes.find(x=>x.id===current);
+  if((view==='recipe'||view==='cook')&&!r)view='list';
+  const parts=view==='unlock'?unlockView():view==='edit'?editView():view==='recipe'?recipeView(r):view==='cook'?cookView(r):listView();
+  const banner=status==='unavailable'&&h('p',{role:'alert',textContent:message||(typeof firebaseConfig==='object'&&firebaseConfig.apiKey?'Recipes could not be loaded. Check your connection.':'Firebase is not set up yet.')});
+  app.replaceChildren(...[banner,...parts].flat(3).filter(Boolean));
+}
+
+function refresh(){
+  if(view==='edit'||view==='unlock')return;
+  const id=document.activeElement&&document.activeElement.id;
+  render();
+  if(id==='search')document.getElementById('search').focus();
+}
+
+function start(){
+  render();
+  const timer=setTimeout(()=>{status='unavailable';refresh()},10000);
+  const fail=()=>{clearTimeout(timer);status='unavailable';refresh()};
+  try{
+    firebase.initializeApp(firebaseConfig);
+    db=firebase.database();auth=firebase.auth();
+  }catch(e){db=auth=null;fail();return}
+  auth.onAuthStateChanged(u=>{signedIn=!!u});
+  db.ref('recipes').on('value',s=>{
+    clearTimeout(timer);status='ready';
+    recipes=Object.entries(s.val()||{}).map(([id,d])=>({id,...d})).sort((a,b)=>String(a.title).localeCompare(String(b.title)));
+    refresh();
+  },fail);
+}
+start();
+</script>
+</body>
+</html>
